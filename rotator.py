@@ -24,6 +24,7 @@ import json
 import os
 import queue
 import random
+import re
 import struct
 import sys
 import threading
@@ -61,7 +62,54 @@ random = false
 
 ; File danh sach proxy (dat cung thu muc voi chuong trinh)
 file = proxies.txt
+
+; Danh sach app (ten file .exe, cach nhau dau phay) duoc di qua proxy
+apps = RobloxPlayerBeta.exe
+
+; true  = chi cac app trong 'apps' di qua proxy, app khac di thang (IP that)
+; false = moi app di qua proxy
+apps_only = false
 """
+
+APP_SUGGESTIONS = ("RobloxPlayerBeta.exe", "RobloxStudioBeta.exe", "Windows10Universal.exe",
+                   "RobloxPlayerLauncher.exe", "chrome.exe", "msedge.exe", "firefox.exe")
+
+
+class AppRules:
+    """Which programs go through the upstream proxy. Replaced attribute-wise from the GUI thread."""
+
+    def __init__(self, apps=(), only=False):
+        self.apps = frozenset(a.lower() for a in apps)
+        self.only = only
+
+    def wants(self, app):
+        return not self.only or app.lower() in self.apps
+
+
+RULES = AppRules()
+
+
+def split_apps(text):
+    return [a.strip() for a in text.split(",") if a.strip()]
+
+
+def save_config_keys(**kv):
+    """Update 'key = value' lines in config.ini in place, keeping the comments."""
+    try:
+        with open(CONFIG_PATH, encoding="utf-8-sig") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        lines = ["[rotator]"]
+    for key, val in kv.items():
+        pat = re.compile(rf"^\s*{re.escape(key)}\s*=")
+        for i, line in enumerate(lines):
+            if pat.match(line):
+                lines[i] = f"{key} = {val}"
+                break
+        else:
+            lines += ["", f"{key} = {val}"]
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
 
 
 def load_config():
@@ -85,6 +133,8 @@ def load_config():
         host=c.get("host", "127.0.0.1").strip(),
         random=str(c.get("random", "false")).strip().lower() in ("1", "true", "yes", "on"),
         file=file if os.path.isabs(file) else os.path.join(HERE, file),
+        apps=split_apps(c.get("apps", "")),
+        apps_only=str(c.get("apps_only", "false")).strip().lower() in ("1", "true", "yes", "on"),
     )
 
 
@@ -416,6 +466,19 @@ async def open_upstream(rot, target, connect):
     raise ConnectionError(f"all retries failed: {last_err}")
 
 
+def split_hostport(hp, default_port):
+    if hp.startswith("["):  # [ipv6]:port
+        host, _, port = hp[1:].partition("]")
+        return host, int(port.lstrip(":") or default_port)
+    host, _, port = hp.rpartition(":")
+    return (host, int(port)) if host and port.isdigit() else (hp, default_port)
+
+
+async def open_direct(host, port):
+    """Connect straight to the destination (no upstream proxy, real IP)."""
+    return await asyncio.wait_for(asyncio.open_connection(host, port), 15)
+
+
 async def handle(rot, server_port, creader, cwriter):
     peer = cwriter.get_extra_info("peername") or ("?", 0)
     # Look the program up right away, before the client side of the socket can go away.
@@ -427,7 +490,7 @@ async def handle(rot, server_port, creader, cwriter):
             cwriter.close()
             return
         lines = head.split(b"\r\n")
-        method, target, _ = lines[0].decode(errors="ignore").split(" ", 2)
+        method, target, version = lines[0].decode(errors="ignore").split(" ", 2)
 
         if target.rstrip("/") in ("http://rotate.local", "rotate.local"):
             p = rot.rotate_now()
@@ -439,24 +502,38 @@ async def handle(rot, server_port, creader, cwriter):
             return
 
         conn.target = display_target(method, target)
+        direct = not RULES.wants(app)
         CONNS[conn.id] = conn
+        kept = [l for l in lines[1:]
+                if not l.lower().startswith((b"proxy-authorization:", b"proxy-connection:"))]
         if method.upper() == "CONNECT":
-            p, ur, uw = await open_upstream(rot, target, connect=True)
+            if direct:
+                p = None
+                ur, uw = await open_direct(*split_hostport(target, 443))
+            else:
+                p, ur, uw = await open_upstream(rot, target, connect=True)
             cwriter.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await cwriter.drain()
             if rest:
                 uw.write(rest)
                 conn.sent += len(rest)
         else:
-            p, ur, uw = await open_upstream(rot, target, connect=False)
-            kept = [l for l in lines[1:]
-                    if not l.lower().startswith((b"proxy-authorization:", b"proxy-connection:"))]
-            data = lines[0] + b"\r\n" + b"\r\n".join(kept) + b"\r\n" + p.auth_header() + b"\r\n" + rest
+            if direct:
+                p = None
+                u = urllib.parse.urlsplit(target)
+                ur, uw = await open_direct(u.hostname, u.port or 80)
+                path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+                first = f"{method} {path} {version}".encode()  # origin-form for the real server
+                data = first + b"\r\n" + b"\r\n".join(kept) + b"\r\n\r\n" + rest
+            else:
+                p, ur, uw = await open_upstream(rot, target, connect=False)
+                data = lines[0] + b"\r\n" + b"\r\n".join(kept) + b"\r\n" + p.auth_header() + b"\r\n" + rest
             uw.write(data)
             conn.sent += len(data)
         await uw.drain()
-        conn.proxy, conn.status = str(p), "Open"
-        log(f"{app} - {conn.target} open through proxy {p}")
+        conn.proxy, conn.status = ("Direct (IP that)" if direct else str(p)), "Open"
+        log(f"{app} - {conn.target} " + ("open directly (khong qua proxy)" if direct
+                                         else f"open through proxy {p}"))
         await asyncio.gather(pipe(creader, uw, conn, "sent"), pipe(ur, cwriter, conn, "recv"))
         conn.status, conn.end = "Closed", time.time()
         log(f"{app} - {conn.target} close, {conn.sent} bytes sent, {conn.recv} bytes "
@@ -514,11 +591,112 @@ def set_system_proxy(enable, server=""):
     inet(None, 37, None, 0)  # INTERNET_OPTION_REFRESH
 
 
+# ----------------------------------------------------------------- dark theme
+# Same palette as RobloxMultiLauncher.
+C_BG = "#2b2b2b"        # window background
+C_PANEL = "#1e1e1e"     # lists / log
+C_FIELD = "#3a3a3a"     # entry fields
+C_BTN = "#1f1f1f"
+C_BTN_HOVER = "#383838"
+C_BORDER = "#4a4a4a"
+C_FG = "#f0f0f0"
+C_MUTED = "#9a9a9a"
+C_DIM = "#6a6a6a"       # closed connections
+C_SEL = "#0a7fc4"
+C_OK = "#5fd08a"
+C_INFO = "#5fb0e8"
+C_ERR = "#e0776b"
+C_WARN = "#e0c06b"      # direct (not proxied) connections
+
+
+def dark_titlebar(win):
+    """Dark title bar (Windows 10 20H1+ / 11)."""
+    try:
+        import ctypes
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        val = ctypes.c_int(1)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (new / old builds)
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val),
+                                                          ctypes.sizeof(val)) == 0:
+                break
+    except Exception:
+        pass
+
+
+def apply_dark_theme(root):
+    from tkinter import ttk
+    st = ttk.Style(root)
+    st.theme_use("clam")
+    font = ("Segoe UI", 9)
+    root.configure(bg=C_BG)
+    root.option_add("*Font", font)
+    for k, v in (("*Background", C_BG), ("*Foreground", C_FG),
+                 ("*Text.Background", C_PANEL), ("*Text.Foreground", C_FG),
+                 ("*Text.insertBackground", C_FG), ("*Text.selectBackground", C_SEL),
+                 ("*Listbox.Background", C_PANEL), ("*Listbox.Foreground", C_FG),
+                 ("*Listbox.selectBackground", C_SEL), ("*Listbox.selectForeground", "#ffffff"),
+                 ("*Menu.Background", C_PANEL), ("*Menu.Foreground", C_FG),
+                 ("*Menu.activeBackground", C_SEL), ("*Menu.activeForeground", "#ffffff"),
+                 ("*Toplevel.Background", C_BG)):
+        root.option_add(k, v)
+
+    st.configure(".", background=C_BG, foreground=C_FG, fieldbackground=C_FIELD,
+                 bordercolor=C_BORDER, lightcolor=C_BG, darkcolor=C_BG,
+                 troughcolor=C_PANEL, selectbackground=C_SEL, selectforeground="#ffffff",
+                 insertcolor=C_FG, font=font)
+    st.map(".", foreground=[("disabled", C_DIM)])
+
+    st.configure("TButton", background=C_BTN, foreground=C_FG, bordercolor=C_BORDER,
+                 lightcolor=C_BTN, darkcolor=C_BTN, padding=(10, 4), relief="flat")
+    st.map("TButton",
+           background=[("disabled", C_BG), ("pressed", "#454545"), ("active", C_BTN_HOVER)],
+           lightcolor=[("active", C_BTN_HOVER)], darkcolor=[("active", C_BTN_HOVER)],
+           bordercolor=[("focus", "#6a6a6a")])
+
+    for w in ("TEntry", "TSpinbox"):
+        st.configure(w, fieldbackground=C_FIELD, foreground=C_FG, bordercolor=C_BORDER,
+                     lightcolor=C_FIELD, darkcolor=C_FIELD, arrowcolor=C_FG,
+                     background=C_BTN, insertcolor=C_FG)
+        st.map(w, fieldbackground=[("disabled", C_BG)], bordercolor=[("focus", C_SEL)],
+               lightcolor=[("focus", C_SEL)])
+
+    for w in ("TCheckbutton", "TRadiobutton"):
+        st.configure(w, background=C_BG, foreground=C_FG,
+                     indicatorbackground=C_FIELD, indicatorforeground="#ffffff")
+        st.map(w, background=[("active", C_BG)],
+               indicatorbackground=[("selected", C_SEL), ("active", "#4a4a4a")])
+
+    st.configure("Treeview", background=C_PANEL, fieldbackground=C_PANEL, foreground=C_FG,
+                 bordercolor=C_BORDER, lightcolor=C_PANEL, darkcolor=C_PANEL, rowheight=22)
+    st.map("Treeview", background=[("selected", C_SEL)], foreground=[("selected", "#ffffff")])
+    st.configure("Treeview.Heading", background=C_PANEL, foreground=C_FG, relief="flat",
+                 bordercolor=C_BORDER, lightcolor=C_PANEL, darkcolor=C_PANEL)
+    st.map("Treeview.Heading", background=[("active", C_BTN_HOVER)])
+
+    for o in ("Vertical", "Horizontal"):
+        st.configure(f"{o}.TScrollbar", background=C_BTN, troughcolor=C_PANEL,
+                     bordercolor=C_PANEL, arrowcolor=C_MUTED, lightcolor=C_BTN, darkcolor=C_BTN)
+        st.map(f"{o}.TScrollbar", background=[("active", C_BTN_HOVER)])
+    st.configure("TCombobox", arrowcolor=C_FG, background=C_BTN, padding=3)
+    st.map("TCombobox", fieldbackground=[("readonly", C_FIELD)],
+           background=[("active", C_BTN_HOVER)], foreground=[("readonly", C_FG)])
+    for k, v in (("background", C_FIELD), ("foreground", C_FG),
+                 ("selectBackground", C_SEL), ("selectForeground", "#ffffff")):
+        root.option_add(f"*TCombobox*Listbox.{k}", v)
+    st.configure("TPanedwindow", background=C_BG)
+    st.configure("Sash", sashthickness=6, gripcount=0, background=C_BG, lightcolor=C_BG,
+                 bordercolor=C_BG)
+    st.configure("TSeparator", background=C_BORDER)
+    st.configure("Status.TLabel", background=C_PANEL, foreground=C_MUTED, padding=(8, 3))
+    st.configure("Muted.TLabel", foreground=C_MUTED)
+    st.configure("Big.TLabel", font=("Segoe UI", 11, "bold"))
+
+
 # ----------------------------------------------------------------------- GUI
 def run_gui():
     import tkinter as tk
     from tkinter import messagebox, ttk
-    from tkinter.scrolledtext import ScrolledText
 
     global _sink
     logq = queue.SimpleQueue()
@@ -535,12 +713,8 @@ def run_gui():
     root.title("Proxy Rotator")
     root.geometry("1100x680")
     root.minsize(760, 420)
-    style = ttk.Style(root)
-    if "vista" in style.theme_names():
-        style.theme_use("vista")
-    style.configure("Treeview", font=("Segoe UI", 9), rowheight=22)
-    style.configure("Treeview.Heading", font=("Segoe UI", 9))
-    style.configure("Big.TLabel", font=("Segoe UI", 11, "bold"))
+    apply_dark_theme(root)
+    dark_titlebar(root)
 
     try:
         args = load_config()
@@ -551,6 +725,9 @@ def run_gui():
         messagebox.showerror("Proxy Rotator", f"LOI: {e}")
         root.destroy()
         return
+    RULES.apps, RULES.only = frozenset(a.lower() for a in args.apps), args.apps_only
+    app_list = list(dict.fromkeys(args.apps))  # display names, original case, no duplicates
+    seen_apps = set(APP_SUGGESTIONS)
 
     listen = f"{'127.0.0.1' if args.host in ('0.0.0.0', '') else args.host}:{args.port}"
     state = {"running": False, "error": None, "orig_proxy": None}
@@ -558,9 +735,15 @@ def run_gui():
     # ---- top bar: current IP / location / countdown + buttons
     top = ttk.Frame(root, padding=(8, 6))
     top.pack(fill="x")
+    bar = ttk.Frame(root, padding=(8, 0, 8, 4))  # filter row
+    bar.pack(fill="x")
+    rules_bar = ttk.Frame(root, padding=(8, 0, 8, 6))  # per-app rules + Windows proxy
+    rules_bar.pack(fill="x")
     ip_var, info_var = tk.StringVar(value="IP ..."), tk.StringVar(value="")
-    ttk.Label(top, textvariable=ip_var, style="Big.TLabel").pack(side="left")
-    ttk.Label(top, textvariable=info_var, foreground="#555").pack(side="left", padx=12)
+    # font set on the widget: the "*Font" option-database default would override the style's font
+    ttk.Label(top, textvariable=ip_var, font=("Segoe UI", 11, "bold"),
+              foreground=C_OK).pack(side="left")
+    ttk.Label(top, textvariable=info_var, style="Muted.TLabel").pack(side="left", padx=12)
 
     def rotate_now():
         rot.rotate_now()
@@ -568,8 +751,42 @@ def run_gui():
 
     btn_rotate = ttk.Button(top, text="Đổi IP ngay", command=rotate_now)
     btn_rotate.pack(side="right")
+
+    # rotation interval, editable live
+    units = {"giây": 1, "phút": 60, "giờ": 3600}
+    iv = args.interval
+    unit0 = "giờ" if iv % 3600 == 0 else ("phút" if iv % 60 == 0 else "giây")
+    iv_var = tk.StringVar(value=str(iv // units[unit0]))
+    unit_var = tk.StringVar(value=unit0)
+
+    def apply_interval(_=None):
+        try:
+            sec = int(float(iv_var.get().replace(",", ".")) * units[unit_var.get()])
+            if sec < 5:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Proxy Rotator", "Thời gian xoay phải là số, tối thiểu 5 giây.")
+            return
+        rot.interval = sec
+        try:
+            save_config_keys(interval=sec)
+        except Exception as e:
+            log(f"[error] Khong luu duoc config.ini: {e}")
+        log(f"Doi thoi gian xoay IP: moi {fmt_dur(sec)} ({sec} giay)")
+
+    ivf = ttk.Frame(top)
+    ivf.pack(side="right", padx=(0, 12))
+    ttk.Label(ivf, text="Đổi IP mỗi").pack(side="left")
+    iv_entry = ttk.Spinbox(ivf, from_=1, to=9999, width=5, textvariable=iv_var)
+    iv_entry.pack(side="left", padx=4)
+    iv_unit = ttk.Combobox(ivf, values=list(units), textvariable=unit_var, width=5, state="readonly")
+    iv_unit.pack(side="left")
+    iv_btn = ttk.Button(ivf, text="Áp dụng", command=apply_interval, width=8)
+    iv_btn.pack(side="left", padx=4)
+    iv_entry.bind("<Return>", apply_interval)
     if args.mode != "time":
-        btn_rotate.state(["disabled"])
+        for w in (btn_rotate, iv_entry, iv_unit, iv_btn):
+            w.state(["disabled"])
 
     sysproxy_var = tk.BooleanVar(value=False)
 
@@ -594,12 +811,10 @@ def run_gui():
             state["orig_proxy"] = None
 
     if os.name == "nt":
-        ttk.Checkbutton(top, text=f"Dùng làm proxy Windows ({listen})", variable=sysproxy_var,
-                        command=toggle_sysproxy).pack(side="right", padx=10)
+        ttk.Checkbutton(rules_bar, text=f"Dùng làm proxy Windows ({listen})", variable=sysproxy_var,
+                        command=toggle_sysproxy).pack(side="right")
 
     # ---- filter row
-    bar = ttk.Frame(root, padding=(8, 0, 8, 4))
-    bar.pack(fill="x")
     ttk.Label(bar, text="Lọc:").pack(side="left")
     filter_var = tk.StringVar()
     ttk.Entry(bar, textvariable=filter_var, width=30).pack(side="left", padx=4)
@@ -614,6 +829,102 @@ def run_gui():
     ttk.Button(bar, text="Xóa kết nối đã đóng", command=clear_closed).pack(side="left")
     ttk.Button(bar, text="Xóa log", command=lambda: logbox.delete("1.0", "end")).pack(side="right")
 
+    # ---- per-app rules: which programs go through the proxy
+    ttk.Label(rules_bar, text="Đi qua proxy:").pack(side="left")
+    only_var = tk.BooleanVar(value=RULES.only)
+    rules_var = tk.StringVar()
+
+    def apply_rules(save=True):
+        RULES.apps = frozenset(a.lower() for a in app_list)
+        RULES.only = only_var.get()
+        if not RULES.only:
+            rules_var.set("mọi app dùng proxy Windows đều đi qua proxy xoay IP")
+        elif app_list:
+            rules_var.set("chỉ: " + ", ".join(app_list) + "   (app khác đi thẳng, IP thật)")
+        else:
+            rules_var.set("chưa chọn app nào -> tất cả đi thẳng, IP thật")
+        if save:
+            try:
+                save_config_keys(apps=", ".join(app_list), apps_only=str(RULES.only).lower())
+            except Exception as e:
+                log(f"[error] Khong luu duoc config.ini: {e}")
+
+    def add_app(name):
+        name = os.path.basename(name.strip())
+        if name and name.lower() not in (a.lower() for a in app_list):
+            app_list.append(name)
+            log(f"Them app vao danh sach proxy: {name}")
+        apply_rules()
+
+    def remove_app(name):
+        for a in list(app_list):
+            if a.lower() == name.lower():
+                app_list.remove(a)
+                log(f"Bo app khoi danh sach proxy: {a}")
+        apply_rules()
+
+    ttk.Radiobutton(rules_bar, text="Tất cả app", variable=only_var, value=False,
+                    command=apply_rules).pack(side="left", padx=(6, 0))
+    ttk.Radiobutton(rules_bar, text="Chỉ app đã chọn", variable=only_var, value=True,
+                    command=apply_rules).pack(side="left", padx=6)
+
+    def open_app_dialog():
+        from tkinter import filedialog
+        dlg = tk.Toplevel(root)
+        dlg.title("Chọn app đi qua proxy")
+        dlg.geometry("460x360")
+        dlg.transient(root)
+        dark_titlebar(dlg)
+        dlg.grab_set()
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="App trong danh sách sẽ đi qua proxy xoay IP\n"
+                            "(khi chọn chế độ \"Chỉ app đã chọn\"):").pack(anchor="w")
+        lb = tk.Listbox(frm, font=("Segoe UI", 10), activestyle="none")
+        lb.pack(fill="both", expand=True, pady=6)
+
+        def reload():
+            lb.delete(0, "end")
+            for a in app_list:
+                lb.insert("end", a)
+
+        row = ttk.Frame(frm)
+        row.pack(fill="x")
+        combo = ttk.Combobox(row, values=sorted(seen_apps - {"?"}, key=str.lower))
+        combo.pack(side="left", fill="x", expand=True)
+
+        def do_add(_=None):
+            if combo.get().strip():
+                add_app(combo.get())
+                combo.set("")
+                reload()
+
+        def do_browse():
+            path = filedialog.askopenfilename(parent=dlg, title="Chọn file .exe",
+                                              filetypes=[("Chương trình", "*.exe"), ("Tất cả", "*.*")])
+            if path:
+                add_app(path)
+                reload()
+
+        def do_remove():
+            for i in reversed(lb.curselection()):
+                remove_app(lb.get(i))
+            reload()
+
+        combo.bind("<Return>", do_add)
+        ttk.Button(row, text="Thêm", command=do_add).pack(side="left", padx=4)
+        ttk.Button(row, text="Chọn file .exe...", command=do_browse).pack(side="left")
+        row2 = ttk.Frame(frm)
+        row2.pack(fill="x", pady=(8, 0))
+        ttk.Button(row2, text="Xóa app đã chọn", command=do_remove).pack(side="left")
+        ttk.Button(row2, text="Đóng", command=dlg.destroy).pack(side="right")
+        reload()
+        combo.focus_set()
+
+    ttk.Button(rules_bar, text="Chọn app...", command=open_app_dialog).pack(side="left", padx=4)
+    ttk.Label(rules_bar, textvariable=rules_var, style="Muted.TLabel").pack(side="left", padx=8)
+    apply_rules(save=False)
+
     # ---- connections table + log, split vertically
     panes = ttk.PanedWindow(root, orient="vertical")
     panes.pack(fill="both", expand=True, padx=8, pady=(0, 4))
@@ -627,23 +938,60 @@ def run_gui():
         tree.heading(c, text=h, anchor="w")
         tree.column(c, width=w, minwidth=50, anchor="e" if c in ("sent", "recv") else "w",
                     stretch=c in ("target", "proxy"))
-    tree.tag_configure("connecting", foreground="#1a5fd0")
-    tree.tag_configure("closed", foreground="#9a9a9a")
-    tree.tag_configure("error", foreground="#c62828")
+    tree.tag_configure("connecting", foreground=C_INFO)
+    tree.tag_configure("closed", foreground=C_DIM)
+    tree.tag_configure("error", foreground=C_ERR)
     vsb = ttk.Scrollbar(tframe, orient="vertical", command=tree.yview)
     tree.configure(yscrollcommand=vsb.set)
+    tree.tag_configure("direct", foreground=C_WARN)
     tree.pack(side="left", fill="both", expand=True)
     vsb.pack(side="right", fill="y")
     panes.add(tframe, weight=3)
 
-    logbox = ScrolledText(panes, height=10, font=("Consolas", 9), wrap="none")
-    logbox.tag_configure("err", foreground="#c62828")
-    logbox.tag_configure("rot", foreground="#2e7d32")
-    panes.add(logbox, weight=2)
+    # right-click a row -> add/remove that program from the proxy list
+    menu = tk.Menu(root, tearoff=0)
+
+    def on_right_click(ev):
+        iid = tree.identify_row(ev.y)
+        if not iid:
+            return
+        tree.selection_set(iid)
+        app = tree.item(iid, "values")[0]
+        if not app or app == "?":
+            return
+        menu.delete(0, "end")
+        if app.lower() in (a.lower() for a in app_list):
+            menu.add_command(label=f"Bỏ {app} khỏi danh sách proxy", command=lambda: remove_app(app))
+        else:
+            def add_and_only():
+                add_app(app)
+                only_var.set(True)
+                apply_rules()
+            menu.add_command(label=f"Cho {app} đi qua proxy", command=lambda: add_app(app))
+            menu.add_command(label=f"Chỉ cho {app} đi qua proxy (app khác đi thẳng)", command=add_and_only)
+        menu.add_separator()
+        menu.add_command(label=f"Lọc theo {app}", command=lambda: filter_var.set(app))
+        menu.tk_popup(ev.x_root, ev.y_root)
+
+    tree.bind("<Button-3>", on_right_click)
+
+    lframe = ttk.Frame(panes)
+    logbox = tk.Text(lframe, height=10, font=("Consolas", 9), wrap="none", bg=C_PANEL, fg=C_FG,
+                     insertbackground=C_FG, selectbackground=C_SEL, relief="flat",
+                     highlightthickness=1, highlightbackground=C_BORDER, highlightcolor=C_BORDER,
+                     padx=6, pady=4)
+    lsb = ttk.Scrollbar(lframe, orient="vertical", command=logbox.yview)
+    logbox.configure(yscrollcommand=lsb.set)
+    logbox.pack(side="left", fill="both", expand=True)
+    lsb.pack(side="right", fill="y")
+    logbox.tag_configure("err", foreground=C_ERR)
+    logbox.tag_configure("rot", foreground=C_OK)
+    logbox.tag_configure("time", foreground=C_MUTED)
+    panes.add(lframe, weight=2)
 
     status_var = tk.StringVar()
-    ttk.Label(root, textvariable=status_var, relief="sunken", anchor="w",
-              padding=(6, 2)).pack(fill="x", side="bottom")
+    ttk.Label(root, textvariable=status_var, style="Status.TLabel",
+              anchor="w").pack(fill="x", side="bottom")
 
     # ---- server thread
     def server_thread():
@@ -680,7 +1028,12 @@ def run_gui():
             at_bottom = logbox.yview()[1] > 0.999
             for ln in lines:
                 tag = "err" if ("[error]" in ln or "[fail]" in ln) else ("rot" if "[rotate]" in ln else "")
-                logbox.insert("end", ln + "\n", tag)
+                stamp, sep, msg = ln.partition("] ")
+                if sep:
+                    logbox.insert("end", stamp + sep, "time")
+                    logbox.insert("end", msg + "\n", tag)
+                else:
+                    logbox.insert("end", ln + "\n", tag)
             extra = int(logbox.index("end-1c").split(".")[0]) - 3000
             if extra > 0:
                 logbox.delete("1.0", f"{extra + 1}.0")
@@ -695,10 +1048,13 @@ def run_gui():
             if c.end and not keep_var.get() and now - c.end > KEEP_CLOSED:
                 CONNS.pop(c.id, None)
                 continue
+            seen_apps.add(c.app)
             if flt and flt not in f"{c.app} {c.target} {c.proxy}".lower():
                 continue
             live.add(c.id)
             tag = {"Connecting": "connecting", "Closed": "closed", "Error": "error"}.get(c.status, "")
+            if not tag and c.proxy.startswith("Direct"):
+                tag = "direct"
             if c.id in items:
                 tree.item(items[c.id], values=row_values(c), tags=(tag,))
             else:
@@ -777,6 +1133,8 @@ def main():
                    help="request = new proxy per connection; time = keep one proxy for --interval seconds")
     s.add_argument("--interval", type=int, default=60)
     s.add_argument("--random", action="store_true", help="pick randomly instead of round-robin")
+    s.add_argument("--apps", default="",
+                   help="comma-separated exe names: only these go through the proxy, others go direct")
 
     c = sub.add_parser("check", help="test random proxies from the list")
     c.add_argument("-f", "--file", default=os.path.join(HERE, "proxies.txt"))
@@ -788,6 +1146,8 @@ def main():
 
     args = ap.parse_args()
     if args.cmd == "serve":
+        if args.apps:
+            RULES.apps, RULES.only = frozenset(a.lower() for a in split_apps(args.apps)), True
         try:
             asyncio.run(serve(args))
         except KeyboardInterrupt:
